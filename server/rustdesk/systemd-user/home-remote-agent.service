@@ -1,0 +1,11 @@
+[Unit]
+Description=Home Remote Agent (status/shutdown/reboot/sleep)
+After=network-online.target
+
+[Service]
+ExecStart=%h/home-remote/agent/home-remote-agent-linux-amd64 --config %h/home-remote/agent/config.json
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

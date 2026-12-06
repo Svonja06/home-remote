@@ -1,0 +1,6 @@
+[Unit]
+Description=rambo-ai one-shot full-shutdown Wake-on-LAN test (7 Dec 2026 03:30 Europe/Rome)
+
+[Service]
+Type=oneshot
+ExecStart=/home/youruser/.local/bin/rambo-ai woltest shutdown --if-idle 45

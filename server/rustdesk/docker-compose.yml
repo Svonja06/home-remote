@@ -1,0 +1,34 @@
+# RustDesk Server OSS (hbbs + hbbr)
+# Official image and host-network layout from
+# https://rustdesk.com/docs/en/self-host/rustdesk-server-oss/docker/
+#
+# Intended host: a Linux machine on your LAN or tailnet (Arch, EndeavourOS, etc.).
+# Usage (after Docker is installed):
+#   mkdir -p data && docker compose up -d
+#   cat data/id_ed25519.pub    # pin this key on every client
+#
+# Ports used (do not publish 21118/21119 unless you also add a reverse proxy):
+#   21115/tcp        hbbs NAT test
+#   21116/tcp+udp    hbbs ID / hole punching
+#   21117/tcp        hbbr relay
+
+services:
+  hbbs:
+    container_name: hbbs
+    image: rustdesk/rustdesk-server:latest
+    command: hbbs
+    volumes:
+      - ./data:/root
+    network_mode: "host"
+    depends_on:
+      - hbbr
+    restart: unless-stopped
+
+  hbbr:
+    container_name: hbbr
+    image: rustdesk/rustdesk-server:latest
+    command: hbbr
+    volumes:
+      - ./data:/root
+    network_mode: "host"
+    restart: unless-stopped

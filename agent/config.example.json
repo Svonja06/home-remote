@@ -1,0 +1,14 @@
+{
+  "listen": "0.0.0.0:9843",
+  "token": "change-me-to-a-long-random-string",
+  "hmacSecret": "optional-but-recommended-hmac-secret",
+  "tlsCert": "",
+  "tlsKey": "",
+  "allowCIDRs": [
+    "192.168.1.0/24",
+    "100.64.0.0/10",
+    "fd7a:115c:a1e0::/48",
+    "127.0.0.1/32",
+    "::1/128"
+  ]
+}

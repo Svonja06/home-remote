@@ -1,0 +1,12 @@
+[Unit]
+Description=RustDesk relay server (hbbr)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/home-remote/server/rustdesk/data
+ExecStart=%h/home-remote/server/rustdesk/bin/hbbr -k _
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

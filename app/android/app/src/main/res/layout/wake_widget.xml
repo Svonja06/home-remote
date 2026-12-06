@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/wake_widget_bg"
+    android:orientation="vertical"
+    android:padding="12dp"
+    android:gravity="center_vertical">
+
+    <TextView
+        android:id="@+id/widget_title"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Home Remote"
+        android:textColor="#E8EAED"
+        android:textSize="12sp" />
+
+    <TextView
+        android:id="@+id/widget_name"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Pin a device in the app"
+        android:textColor="#FFFFFF"
+        android:textStyle="bold"
+        android:textSize="16sp"
+        android:paddingTop="2dp"
+        android:paddingBottom="8dp" />
+
+    <Button
+        android:id="@+id/widget_wake"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Wake"
+        android:textAllCaps="false" />
+</LinearLayout>

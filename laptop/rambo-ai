@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# rambo-ai — wake a desktop PC for local AI coding, run/queue jobs, check health, set away/hold.
+# Install on an always-on host (~/.local/bin/rambo-ai). Talks to home-remote-agent on the desktop :9843.
+# Docs: docs/RAMBO-POWER.md in this repository.
+set -uo pipefail
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/rambo-ai"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/rambo-ai"
+QUEUE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/rambo-ai/queue"
+mkdir -p "$CONF_DIR" "$STATE_DIR" "$QUEUE_DIR"
+[ -f "$CONF_DIR/config" ] && . "$CONF_DIR/config"
+RAMBO_TS="${RAMBO_TS:-100.64.0.2}"
+RAMBO_MAC="${RAMBO_MAC:-aa:bb:cc:dd:ee:ff}"
+TOKEN_FILE="${TOKEN_FILE:-$HOME/.config/home-remote/agent-token.txt}"
+WAKE_CMD="${WAKE_CMD:-$HOME/.local/bin/wake-desktop}"
+NIGHT_START="${NIGHT_START:-0}"   # hour, Europe/Rome
+NIGHT_END="${NIGHT_END:-7}"
+AWAY_FILE="$CONF_DIR/away"
+LOG="$STATE_DIR/rambo-ai.log"
+
+log() {
+  local line; line="$(date '+%F %T') $*"
+  echo "$line" >>"$LOG"
+  if [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 262144 ]; then mv -f "$LOG" "$LOG.1"; fi
+}
+say() { echo "rambo-ai: $*" >&2; }
+die() { say "$*"; log "ERROR $*"; exit 1; }
+
+token() { tr -d '\r\n' <"$TOKEN_FILE" 2>/dev/null || die "token file missing: $TOKEN_FILE"; }
+
+lan_ip() { ip neigh 2>/dev/null | awk -v m="$RAMBO_MAC" 'tolower($5)==m && $1 ~ /^192\./ {print $1; exit}'; }
+
+# api METHOD PATH [JSON] [TIMEOUT]
+api() {
+  local m="$1" p="$2" body="${3:-}" to="${4:-6}" host out
+  for host in "$RAMBO_TS" $(lan_ip); do
+    if [ -n "$body" ]; then
+      out=$(curl -sS -m "$to" -X "$m" -H "Authorization: Bearer $(token)" -H 'Content-Type: application/json' --data "$body" "http://$host:9843$p" 2>/dev/null) && { echo "$out"; return 0; }
+    else
+      out=$(curl -sS -m "$to" -X "$m" -H "Authorization: Bearer $(token)" "http://$host:9843$p" 2>/dev/null) && { echo "$out"; return 0; }
+    fi
+  done
+  return 1
+}
+
+is_up() { api GET /status '' 3 | jq -e '.ok == true' >/dev/null 2>&1; }
+
+is_night() { local h; h=$(TZ=Europe/Rome date +%-H); [ "$h" -ge "$NIGHT_START" ] && [ "$h" -lt "$NIGHT_END" ]; }
+
+is_away() {
+  [ -f "$AWAY_FILE" ] || return 1
+  local until; until=$(sed -n 's/^until=//p' "$AWAY_FILE")
+  if [ -n "$until" ] && [ "$(date +%s)" -gt "$(date -d "$until" +%s 2>/dev/null || echo 9999999999)" ]; then
+    rm -f "$AWAY_FILE"; log "away flag expired ($until)"; return 1
+  fi
+  return 0
+}
+
+heavy_ok() { is_night || is_away; }
+
+cmd_wake() {
+  local aimode=1 waitollama=1 reason="rambo-ai wake"
+  while [ $# -gt 0 ]; do case "$1" in
+    --no-aimode) aimode=0;; --no-wait-ollama) waitollama=0;; --reason) reason="$2"; shift;; *) ;; esac; shift; done
+  if ! is_up; then
+    say "Desktop PC is off/asleep, sending Wake-on-LAN..."
+    log "wake: sending magic packet ($reason)"
+    local t0; t0=$(date +%s)
+    "$WAKE_CMD" >/dev/null 2>&1 || true
+    local n=0
+    until is_up; do
+      sleep 3; n=$((n+3))
+      if [ $((n % 30)) -eq 0 ]; then "$WAKE_CMD" >/dev/null 2>&1 || true; fi
+      [ $n -ge 240 ] && die "Desktop PC did not answer within 240 s after WoL (BIOS ErP/PCI-E wake? see docs)"
+    done
+    say "Desktop PC is up after $(( $(date +%s) - t0 )) s"
+    log "wake: up after $(( $(date +%s) - t0 ))s"
+  fi
+  api POST /ai/session "{\"armed\":true,\"reason\":$(jq -Rn --arg r "$reason" '$r')}" >/dev/null || say "could not arm AI session"
+  if [ $aimode -eq 1 ]; then
+    local r; r=$(api POST /ai/mode '{"dryRun":false}' 60)
+    if [ -n "$r" ]; then
+      local sk; sk=$(echo "$r" | jq -r '.skipped // empty')
+      if [ -n "$sk" ]; then say "AI mode: app cleanup skipped ($sk)"; log "aimode skipped: $sk"
+      else say "AI mode: closed $(echo "$r" | jq '(.closedGracefully|length)+(.forceKilled|length)') process(es)"; log "aimode: $(echo "$r" | jq -c '[.closedGracefully[]?.name, .forceKilled[]?.name] | unique')"; fi
+    fi
+  fi
+  if [ $waitollama -eq 1 ]; then
+    local n=0
+    until api GET /health '' 8 | jq -e '.readyForAI == true' >/dev/null 2>&1; do
+      sleep 5; n=$((n+5))
+      if [ $n -ge 150 ]; then
+        say "Ollama not ready after 150 s (if Desktop PC booted to the login screen, Ollama only starts after Windows sign-in)"
+        return 3
+      fi
+    done
+    say "Ollama is ready"
+  fi
+  return 0
+}
+
+cmd_health() {
+  local q=""; [ "${1:-}" = "--deep" ] && { q="?deep=1"; shift; }
+  local h; h=$(api GET "/health$q" '' 60) || { echo "Desktop PC: off/asleep or unreachable"; return 1; }
+  if [ "${1:-}" = "--json" ]; then echo "$h"; return; fi
+  echo "$h" | jq -r '
+    "Desktop PC  \(.time)  thermal=\(.thermal)  armed=\(.armed) \(.armedReason // "")",
+    "GPU    \(.sample.gpu.name // "?")  \(.sample.gpu.tempC)°C  util \(.sample.gpu.utilPct)%  \(.sample.gpu.powerW)W / limit \(.sample.gpu.powerLimitW)W",
+    "CPU    \(if .sample.cpu.ok then "\(.sample.cpu.tempC)°C  load \(.sample.cpu.loadPct)%  \(.sample.cpu.powerW)W" else "n/a (\(.sample.cpu.err))" end)",
+    "User   logged-in=\(.sample.presence.userLoggedIn)  input idle \(.sample.presence.idleSec)s  fullscreen=\(.sample.presence.fullscreen)",
+    "Ollama up=\(.sample.ollama.up)  loaded=\(.sample.ollama.models // [] | join(", "))  readyForAI=\(.readyForAI)",
+    "Jobs   \(.jobs // [] | map(.name) | join(", "))   hold=\(.hold)",
+    "Idle   \(.idleSec)s   off action=\(.offAction)",
+    "Now    \(.decision)",
+    (if (.blockers // []) | length > 0 then "Block  \(.blockers | join("; "))" else empty end)'
+  local away="no"; is_away && away="yes ($(cat "$AWAY_FILE" | tr '\n' ' '))"
+  echo "Laptop night=$(is_night && echo yes || echo no) away=$away queued=$(ls "$QUEUE_DIR" | wc -l)"
+}
+
+RA_JOB_ID=""; RA_HB=""
+job_cleanup() {
+  [ -n "$RA_HB" ] && kill "$RA_HB" 2>/dev/null; RA_HB=""
+  [ -n "$RA_JOB_ID" ] && api POST /job/end "{\"id\":\"$RA_JOB_ID\"}" >/dev/null; RA_JOB_ID=""
+}
+hb_loop() { local id="$1" ttl="$2"; while sleep 240; do api POST /job/heartbeat "{\"id\":\"$id\",\"ttlMin\":$ttl}" >/dev/null 2>&1; done; }
+
+cmd_run() {
+  local heavy=0 now=0 name="laptop-job" ttl=60 aimode=1
+  while [ $# -gt 0 ]; do case "$1" in
+    --heavy) heavy=1;; --now) now=1;; --name) name="$2"; shift;; --ttl) ttl="$2"; shift;; --no-aimode) aimode=0;;
+    --) shift; break;; *) break;; esac; shift; done
+  [ $# -gt 0 ] || die "usage: rambo-ai run [--heavy] [--now] [--name N] [--ttl MIN] -- command..."
+  if [ $heavy -eq 1 ] && [ $now -eq 0 ] && ! heavy_ok; then
+    local f="$QUEUE_DIR/$(date +%Y%m%d-%H%M%S)-${name//[^A-Za-z0-9_.-]/_}.job"
+    { printf 'NAME=%q\nTTL=%q\nDIR=%q\nCMD=(' "$name" "$ttl" "$PWD"; printf '%q ' "$@"; printf ')\n'; } >"$f"
+    say "heavy job queued for tonight ($NIGHT_START:00-$NIGHT_END:00 Rome): $f  (use --now to run anyway)"
+    log "queued $name"
+    return 0
+  fi
+  local wa=(); [ $aimode -eq 0 ] && wa+=(--no-aimode)
+  cmd_wake "${wa[@]}" --reason "job $name" || die "Desktop PC not ready"
+  local th
+  while th=$(api GET /health '' 8 | jq -r '.thermal'); [ "$th" = "paused" ] || [ "$th" = "stopped" ]; do say "Desktop PC cooling ($th), waiting 60 s"; sleep 60; done
+  RA_JOB_ID=$(api POST /job/start "{\"name\":$(jq -Rn --arg n "$name" '$n'),\"ttlMin\":$ttl,\"heavy\":$([ $heavy -eq 1 ] && echo true || echo false)}" | jq -r '.id // empty')
+  [ -n "$RA_JOB_ID" ] || say "warning: job lease not registered"
+  log "run $name (job $RA_JOB_ID): $*"
+  hb_loop "$RA_JOB_ID" "$ttl" & RA_HB=$!
+  trap 'job_cleanup' EXIT INT TERM
+  RAMBO_OLLAMA_URL="http://$RAMBO_TS:11434" "$@"
+  local rc=$?
+  job_cleanup; trap - EXIT INT TERM
+  log "done $name rc=$rc"
+  return $rc
+}
+
+cmd_queue() {
+  case "${1:-list}" in
+    list) ls -1 "$QUEUE_DIR";;
+    clear) rm -f "$QUEUE_DIR"/*.job; say "queue cleared";;
+    run)
+      local force=0; [ "${2:-}" = "--force" ] && force=1
+      [ $force -eq 1 ] || heavy_ok || { say "not night and not away; queue stays (use --force)"; return 0; }
+      local f
+      for f in "$QUEUE_DIR"/*.job; do
+        [ -e "$f" ] || { say "queue empty"; return 0; }
+        heavy_ok || [ $force -eq 1 ] || { say "night window over; remaining jobs wait"; return 0; }
+        local NAME TTL DIR CMD; . "$f"; mv "$f" "$f.running"
+        ( cd "$DIR" 2>/dev/null || cd ~; cmd_run --now --name "$NAME" --ttl "$TTL" -- "${CMD[@]}" ) >>"$STATE_DIR/job-$NAME.out" 2>&1
+        log "queue: $NAME finished rc=$?"; rm -f "$f.running"
+      done;;
+    *) die "usage: rambo-ai queue list|run [--force]|clear";;
+  esac
+}
+
+cmd_away() {
+  case "${1:-status}" in
+    on) { echo "set=$(date -Iseconds)"; [ -n "${2:-}" ] && echo "until=$2"; } >"$AWAY_FILE"; say "away ON${2:+ until $2}: heavy jobs run any time"; log "away on ${2:-}";;
+    off) rm -f "$AWAY_FILE"; say "away OFF"; log "away off";;
+    status) is_away && { echo "away: on"; cat "$AWAY_FILE"; } || echo "away: off";;
+    *) die "usage: rambo-ai away on [YYYY-MM-DD]|off|status";;
+  esac
+}
+
+cmd_hold() {
+  local m="${1:-}"; [ -n "$m" ] || die "usage: rambo-ai hold <minutes>|off"
+  [ "$m" = "off" ] && m=0
+  api POST /hold "{\"minutes\":$m}" >/dev/null && say "hold ${m} min set" || die "Desktop PC unreachable"
+}
+
+cmd_aimode() {
+  local dry=true force=false
+  while [ $# -gt 0 ]; do case "$1" in --apply) dry=false;; --force) force=true;; esac; shift; done
+  api POST /ai/mode "{\"dryRun\":$dry,\"force\":$force}" 90 | jq '{dryRun, skipped, presence, wouldClose: [.wouldClose[]?.name] | group_by(.) | map("\(.[0]) x\(length)"), closed: [.closedGracefully[]?.name], killed: [.forceKilled[]?.name], failed: .failed, keepFile, thirdPartyServicesNotTouched}'
+}
+
+cmd_woltest() {
+  local kind="${1:-sleep}"; shift || true
+  local ifidle=30 force=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --if-idle) ifidle="$2"; shift;;
+    --force) force=1;;
+    *) die "usage: rambo-ai woltest sleep|shutdown [--if-idle MIN] [--force]";;
+  esac; shift; done
+  case "$kind" in sleep|shutdown) ;; *) die "usage: rambo-ai woltest sleep|shutdown [--if-idle MIN] [--force]";; esac
+  [[ "$ifidle" =~ ^[0-9]+$ ]] || die "--if-idle must be a number of minutes"
+  local res="$STATE_DIR/woltest.log"
+  mkdir -p "$STATE_DIR"
+
+  # Skip if the user was active, a RustDesk session is open (deep blockers),
+  # or a job/hold is active. Do not skip a shutdown test only because someone
+  # is signed in: auto sign-in is on, and a real S5 test has to shut down.
+  # postwake=1 after we ourselves woke a sleeping PC: ignore stale pre-sleep
+  # idle, but skip if there is fresh input (or other live-use signals).
+  woltest_skip_reason() {
+    [ "$force" -eq 1 ] && return 1
+    local idle fs bl jobs why=""
+    idle=$(echo "$h" | jq -r '.sample.presence.idleSec // 0')
+    fs=$(echo "$h" | jq -r '.sample.presence.fullscreen')
+    bl=$(echo "$h" | jq '(.blockers // []) | length')
+    jobs=$(echo "$h" | jq '(.jobs // []) | length')
+    if [ "${postwake:-0}" = 1 ]; then
+      [ "${idle:-0}" -lt 45 ] && why="user input ${idle}s ago after the pre-test wake"
+    else
+      [ "${idle:-0}" -lt $((ifidle*60)) ] && why="user input ${idle}s ago"
+    fi
+    [ "$fs" = "true" ] && why="fullscreen app"
+    [ "$bl" -gt 0 ] && why="blockers: $(echo "$h" | jq -r '.blockers | join("; ")')"
+    [ "$jobs" -gt 0 ] && why="jobs active"
+    [ "$(echo "$h" | jq -r '.hold')" = "true" ] && why="hold active"
+    [ -n "$why" ] && { printf '%s' "$why"; return 0; }
+    return 1
+  }
+
+  set_s5_verified() {
+    local out
+    out=$(api POST /power/s5-verified '{}' 20) || out=""
+    if echo "$out" | jq -e '.ok == true or .s5WolVerified == true' >/dev/null 2>&1; then
+      echo "$(date -Iseconds) s5WolVerified=true set on the agent" >>"$res"
+      say "s5WolVerified set on Desktop PC (auto-off may now shut down when nobody is signed in)"
+      rm -f "$STATE_DIR/s5-wol-pass"
+      return 0
+    fi
+    echo "$(date -Iseconds) s5WolVerified NOT set automatically (no /power/s5-verified on this agent, or persist failed). Set power.s5WolVerified=true in C:\\ProgramData\\HomeRemoteAgent\\config.json after this PASS." >>"$res"
+    printf 'pass_at=%s\npending=1\n' "$(date -Iseconds)" >"$STATE_DIR/s5-wol-pass"
+    say "shutdown WoL passed, but s5WolVerified could not be written yet (agent needs the persist endpoint, or a manual config edit)"
+    return 1
+  }
+
+  run_cycle() {
+    log "woltest $kind: powering off"
+    api POST "/$kind" '{}' >/dev/null || die "power action failed"
+    local n=0
+    while is_up; do
+      sleep 3; n=$((n+3))
+      [ $n -gt 120 ] && { echo "$(date -Iseconds) $kind FAIL: never went down" >>"$res"; die "Desktop PC did not go down"; }
+    done
+    # Wait until it is unreachable, plus a short settle time (a bit longer for S5).
+    sleep $([ "$kind" = "sleep" ] && echo 30 || echo 45)
+    local t0; t0=$(date +%s)
+    "$WAKE_CMD" >/dev/null 2>&1
+    n=0
+    until is_up; do
+      sleep 3; n=$((n+3))
+      [ $((n % 30)) -eq 0 ] && "$WAKE_CMD" >/dev/null 2>&1
+      [ $n -ge 240 ] && break
+    done
+    if is_up; then
+      echo "$(date -Iseconds) $kind PASS: woke after $(( $(date +%s)-t0 ))s" >>"$res"
+      say "WoL from $kind PASSED"
+      [ "$kind" = "shutdown" ] && set_s5_verified || true
+      api POST /ai/session '{"armed":true,"reason":"woltest"}' >/dev/null
+      return 0
+    fi
+    echo "$(date -Iseconds) $kind FAIL: no answer 240s after WoL" >>"$res"
+    say "WoL from $kind FAILED (press the power button; check BIOS: ErP off, Power On By PCI-E on)"
+    return 1
+  }
+
+  local h postwake=0
+  if ! h=$(api GET '/health?deep=1' '' 60); then
+    if [ "$kind" != "shutdown" ]; then
+      # Already off/asleep (e.g. the agent's auto-sleep ran): just test the wake half.
+      local t0; t0=$(date +%s); "$WAKE_CMD" >/dev/null 2>&1
+      local n=0; until is_up; do sleep 3; n=$((n+3)); [ $((n % 30)) -eq 0 ] && "$WAKE_CMD" >/dev/null 2>&1; [ $n -ge 240 ] && break; done
+      if is_up; then
+        local last; last=$(api GET /health '' 8 | jq -r '.lastOff // "unknown (agent restarted)"')
+        echo "$(date -Iseconds) wake-only PASS: was unreachable, woke after $(( $(date +%s)-t0 ))s (agent last off: $last)" >>"$res"
+        api POST /ai/session '{"armed":true,"reason":"woltest"}' >/dev/null; say "WoL wake-only test PASSED"; return 0
+      fi
+      echo "$(date -Iseconds) wake-only FAIL: unreachable and no answer 240s after WoL (may be fully powered off)" >>"$res"; die "Desktop PC unreachable and did not wake"
+    fi
+    # A shutdown test that only wakes an already-sleeping PC would not prove S5.
+    # Wake first, then shut down and WoL.
+    say "Desktop PC is off/asleep; waking first so the full-shutdown test can run"
+    log "woltest shutdown: pre-wake (was unreachable)"
+    local t0; t0=$(date +%s); "$WAKE_CMD" >/dev/null 2>&1
+    local n=0; until is_up; do sleep 3; n=$((n+3)); [ $((n % 30)) -eq 0 ] && "$WAKE_CMD" >/dev/null 2>&1; [ $n -ge 240 ] && break; done
+    if ! is_up; then
+      echo "$(date -Iseconds) shutdown FAIL: pre-wake, no answer 240s after WoL" >>"$res"
+      die "Desktop PC unreachable and did not wake; shutdown test not started"
+    fi
+    say "pre-wake ok after $(( $(date +%s)-t0 ))s; waiting 90s to confirm nobody started using it"
+    sleep 90
+    h=$(api GET '/health?deep=1' '' 60) || { echo "$(date -Iseconds) shutdown FAIL: unreachable after pre-wake settle" >>"$res"; die "Desktop PC went unreachable after pre-wake"; }
+    postwake=1
+  fi
+  if [ $force -eq 0 ]; then
+    local why
+    why=$(woltest_skip_reason || true)
+    if [ -n "$why" ]; then
+      echo "$(date -Iseconds) $kind SKIP: $why" >>"$res"
+      say "woltest skipped: $why"
+      return 2
+    fi
+  fi
+  run_cycle
+}
+
+usage() {
+  cat <<'U'
+rambo-ai wake [--no-aimode] [--no-wait-ollama]   wake Desktop PC (WoL), arm AI session, close non-essential apps (skipped if you're using it), wait for Ollama
+rambo-ai status | health [--deep] [--json]       quick on/off | temps, GPU load, idle, jobs, what the power manager will do
+rambo-ai run [--heavy] [--now] [--name N] [--ttl MIN] -- cmd...
+                                                 run cmd (on the laptop) with a job lease on Desktop PC; --heavy waits for night/away unless --now
+rambo-ai queue list|run [--force]|clear          night queue (timer runs it at 00:15)
+rambo-ai away on [YYYY-MM-DD]|off|status         "user away from home" flag: heavy jobs allowed any time
+rambo-ai hold <minutes>|off                      keep Desktop PC on (blocks auto-sleep/shutdown)
+rambo-ai aimode [--apply] [--force]              dry-run (default) or apply the "close everything but the keep-list" cleanup
+rambo-ai sleep|shutdown                          power Desktop PC down now
+rambo-ai woltest sleep|shutdown [--if-idle MIN] [--force]   power down + WoL + verify; logs to ~/.local/state/rambo-ai/woltest.log
+U
+}
+
+case "${1:-}" in
+  wake) shift; cmd_wake "$@";;
+  status) is_up && echo "Desktop PC: on" || { echo "Desktop PC: off/asleep"; exit 1; };;
+  health) shift; cmd_health "$@";;
+  run) shift; cmd_run "$@";;
+  queue) shift; cmd_queue "$@";;
+  away) shift; cmd_away "$@";;
+  hold) shift; cmd_hold "$@";;
+  aimode) shift; cmd_aimode "$@";;
+  sleep|shutdown) api POST "/$1" '{}' >/dev/null && echo "Desktop PC: $1 requested" || die "unreachable";;
+  woltest) shift; cmd_woltest "$@";;
+  *) usage;;
+esac

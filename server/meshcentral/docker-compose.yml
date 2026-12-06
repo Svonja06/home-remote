@@ -1,0 +1,26 @@
+# Optional MeshCentral server. Official image:
+# https://docs.meshcentral.com/install/container/
+#
+# Bound to 8080/8443 so it does not grab host 80/443.
+# Prefer reaching it over your tailnet (https://host:8443) rather than
+# port-forwarding the home router. Create the first admin account immediately,
+# then disable public registration.
+
+services:
+  meshcentral:
+    image: ghcr.io/ylianst/meshcentral:latest
+    container_name: meshcentral
+    restart: unless-stopped
+    environment:
+      - DYNAMIC_CONFIG=false
+      - ALLOW_NEW_ACCOUNTS=true
+      - PORT=8443
+      - REDIR_PORT=8080
+    volumes:
+      - ./data:/opt/meshcentral/meshcentral-data
+      - ./files:/opt/meshcentral/meshcentral-files
+      - ./web:/opt/meshcentral/meshcentral-web
+      - ./backups:/opt/meshcentral/meshcentral-backups
+    ports:
+      - "8443:8443"
+      - "8080:8080"

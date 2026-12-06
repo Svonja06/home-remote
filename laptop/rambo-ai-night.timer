@@ -1,0 +1,9 @@
+[Unit]
+Description=rambo-ai night queue (00:15 Europe/Rome)
+
+[Timer]
+OnCalendar=*-*-* 00:15:00 Europe/Rome
+Persistent=false
+
+[Install]
+WantedBy=timers.target

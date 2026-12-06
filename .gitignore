@@ -1,0 +1,61 @@
+# OS / editors
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+*.iml
+.vscode/
+
+# Secrets and local config — never commit these
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_ed25519
+id_ed25519.pub
+*.jks
+*.keystore
+key.properties
+local.properties
+config.json
+!**/config.example.json
+**/secrets/
+agent-token.txt
+*.token
+
+# Go
+agent/dist/
+*.exe
+*.test
+vendor/
+
+# Flutter / Dart
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/.packages
+app/build/
+app/.pub-cache/
+app/.pub/
+app/coverage/
+
+# Android
+**/.gradle/
+**/captures/
+**/*.apk
+**/*.aab
+**/*.ap_
+app/android/local.properties
+
+# Prebuilt binaries and snapshots (build them yourself)
+agent-bin/
+*.zip
+*.tar.gz
+HomeRemote-*.apk
+app-debug.apk
+
+# Python
+__pycache__/
+*.pyc

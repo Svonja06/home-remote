@@ -1,0 +1,18 @@
+[Unit]
+Description=Home Remote Agent (status, shutdown, reboot, sleep)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/home-remote-agent --config /etc/home-remote-agent/config.json
+Restart=always
+RestartSec=3
+User=root
+Group=root
+NoNewPrivileges=yes
+# Power actions need to talk to systemd/logind.
+# The binary is run as root so this works before login.
+
+[Install]
+WantedBy=multi-user.target

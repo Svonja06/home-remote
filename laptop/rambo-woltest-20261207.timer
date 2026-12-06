@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule rambo-ai S5 WoL test at 03:30 on 7 Dec 2026 (Europe/Rome)
+
+[Timer]
+OnCalendar=2026-12-07 03:30:00 Europe/Rome
+Persistent=false
+AccuracySec=1s
+Unit=rambo-woltest-20261207.service
+
+[Install]
+WantedBy=timers.target

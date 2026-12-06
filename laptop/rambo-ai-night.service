@@ -1,0 +1,6 @@
+[Unit]
+Description=rambo-ai: run queued heavy AI jobs on Desktop PC during the night window
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/rambo-ai queue run
